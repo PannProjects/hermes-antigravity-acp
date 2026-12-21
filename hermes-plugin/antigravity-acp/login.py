@@ -33,9 +33,11 @@ import getpass
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -118,6 +120,103 @@ def _safe_auth_url(line: str) -> str | None:
 _ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
 # Same opt-out tokens as the engines' three-mode policy (issue #182).
 _ISOLATED_HOME_OPT_OUTS = frozenset({"0", "false", "off", "disabled"})
+_THINKING_LEVELS = ("low", "medium", "high", "xhigh")
+_AUTH_EPOCH_FILENAME = "antigravity-acp-auth-epoch"
+
+
+def _resolve_hermes_home() -> Path | None:
+    try:
+        from hermes_constants import get_hermes_home as _resolve_home
+
+        return Path(_resolve_home())
+    except Exception:
+        pass
+    configured = str(os.environ.get("HERMES_HOME", "") or "").strip()
+    if configured:
+        return Path(os.path.expandvars(os.path.expanduser(configured)))
+    return None
+
+
+def _cache_root() -> Path:
+    base = _resolve_hermes_home()
+    if base is not None:
+        return base / "cache"
+    xdg_state = str(os.environ.get("XDG_STATE_HOME", "") or "").strip()
+    state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+    return state_root / "hermes-antigravity-acp"
+
+
+def _auth_epoch_path() -> Path:
+    return _cache_root() / _AUTH_EPOCH_FILENAME
+
+
+def _clear_stale_session_state() -> None:
+    """Clear local resume checkpoints and bump the auth epoch after a login.
+
+    Never reads, copies, or touches vendor credential files. Clearing only
+    plugin-owned session checkpoints ensures a newly signed-in account never
+    attempts to resume the previous account's native session IDs, and bumping
+    the non-secret auth-epoch marker lets any running Hermes process invalidate
+    its in-memory model/probe caches immediately.
+    """
+    cache_dir = _cache_root()
+
+    # 1. Remove Parked-MCP disk-resume checkpoint (regular non-symlink file only).
+    parked_override = str(os.environ.get("HERMES_ANTIGRAVITY_ACP_PARKED_STATE_FILE", "") or "").strip()
+    parked_path = Path(parked_override).expanduser() if parked_override else cache_dir / "antigravity-acp-parked-sessions.json"
+    try:
+        if not parked_path.is_symlink() and parked_path.is_file():
+            parked_path.unlink()
+    except OSError:
+        pass
+
+    # 2. Clear Replay session entries while preserving aggregate usage telemetry.
+    replay_override = str(os.environ.get("HERMES_ANTIGRAVITY_ACP_STATE_FILE", "") or "").strip()
+    replay_path = Path(replay_override).expanduser() if replay_override else cache_dir / "antigravity-acp-sessions.json"
+    try:
+        if not replay_path.is_symlink() and replay_path.is_file():
+            payload = json.loads(replay_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("states"):
+                payload["states"] = {}
+                fd, tmp_name = tempfile.mkstemp(dir=str(replay_path.parent), prefix=".antigravity-acp-state-")
+                try:
+                    os.fchmod(fd, 0o600)
+                except (AttributeError, OSError):
+                    pass
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(payload, fh)
+                    os.replace(tmp_name, replay_path)
+                except OSError:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+    except (OSError, ValueError):
+        pass
+
+    # 3. Bump non-secret auth-epoch marker (0600, atomic replace, never follows symlinks).
+    epoch_path = _auth_epoch_path()
+    try:
+        if epoch_path.is_symlink():
+            return
+        epoch_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(epoch_path.parent), prefix=".antigravity-acp-epoch-")
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"{time.time_ns()}\n")
+            os.replace(tmp_name, epoch_path)
+        except OSError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _create_default_isolated_home() -> str:
@@ -1221,6 +1320,296 @@ def _resolve_cli_login_command() -> list[str]:
     return [target, "acp", "--login"]
 
 
+def _resolve_cli_serve_command() -> list[str]:
+    """Verified unified-CLI command for an ACP ``initialize`` + ``session/new`` probe.
+
+    Uses the exact same publisher-pin verification as ``_resolve_cli_login_command``
+    and returns the managed launcher on POSIX or ``[target, *args]`` on Windows.
+    """
+    command = str(Path.home() / ".local" / "bin" / _cli_launcher_name())
+    launcher = Path(command)
+    if not launcher.is_file() or launcher.is_symlink():
+        raise LoginError("Unified CLI ACP launcher is missing; cannot fetch models.")
+    try:
+        raw = launcher.read_bytes().decode("utf-8")
+    except (OSError, UnicodeError):
+        raise LoginError("Unified CLI ACP launcher is unreadable; cannot fetch models.") from None
+    texts = {raw, raw.replace("\r\n", "\n")}
+    matched, missing_archive, verified_archive = _match_managed_launcher(
+        texts,
+        _load_publisher_pins("cli"),
+        Path.home() / ".local" / "opt" / "antigravity-acp",
+        _cli_candidate_launch_args,
+    )
+    if matched is None:
+        if missing_archive and not verified_archive:
+            raise LoginError("Verified unified CLI ACP archive is missing or invalid; cannot fetch models.")
+        raise LoginError("Unified CLI ACP launcher is not managed; cannot fetch models.")
+    target, args = matched
+    if os.name == "nt":
+        return [target, *args]
+    return [command]
+
+
+def _effort_groups(ids: list[str]) -> dict[str, list[str]]:
+    """``{base: [sibling ids in offered order]}`` for bases with 2+ ``<base>-<level>`` ids."""
+    groups: dict[str, list[str]] = {}
+    for model_id in dict.fromkeys(ids):
+        base, _, suffix = model_id.rpartition("-")
+        if base and suffix in _THINKING_LEVELS:
+            groups.setdefault(base, []).append(model_id)
+    return {base: group for base, group in groups.items() if len(group) > 1 and base not in ids}
+
+
+def _summarize_account_models(session_result: dict) -> dict:
+    """Extract live model IDs and thinking effort levels from a ``session/new`` result."""
+    raw_entries: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+
+    def _add(raw_id: object, raw_label: object) -> None:
+        model_id = str(raw_id or "").strip()
+        if not model_id or model_id in seen_ids:
+            return
+        seen_ids.add(model_id)
+        label = str(raw_label or "").strip()
+        entry: dict[str, str] = {"id": model_id}
+        if label and label != model_id:
+            entry["label"] = label
+        raw_entries.append(entry)
+
+    models_obj = session_result.get("models") if isinstance(session_result.get("models"), dict) else {}
+    available = models_obj.get("availableModels") if isinstance(models_obj.get("availableModels"), list) else []
+    for item in available:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("_meta") if isinstance(item.get("_meta"), dict) else {}
+        if str(meta.get("copilotEnablement") or "").strip().lower() == "disabled":
+            continue
+        _add(item.get("modelId"), item.get("name"))
+
+    config_options = session_result.get("configOptions") if isinstance(session_result.get("configOptions"), list) else []
+    config_efforts: list[str] = []
+    for opt in config_options:
+        if not isinstance(opt, dict):
+            continue
+        opt_id = str(opt.get("id") or "").strip().lower()
+        opt_cat = str(opt.get("category") or "").strip().lower()
+        options_list = opt.get("options") if isinstance(opt.get("options"), list) else []
+        if opt_id == "model" or opt_cat == "model":
+            for choice in options_list:
+                if not isinstance(choice, dict):
+                    continue
+                meta = choice.get("_meta") if isinstance(choice.get("_meta"), dict) else {}
+                if str(meta.get("copilotEnablement") or "").strip().lower() == "disabled":
+                    continue
+                _add(choice.get("value"), choice.get("name") or choice.get("label"))
+        elif opt_id in ("thought_level", "reasoning_effort") or opt_cat == "thought_level":
+            for choice in options_list:
+                if not isinstance(choice, dict):
+                    continue
+                val = str(choice.get("value") or "").strip().lower()
+                if val and val not in config_efforts:
+                    config_efforts.append(val)
+
+    all_ids = [row["id"] for row in raw_entries]
+    groups = _effort_groups(all_ids)
+    base_of = {model_id: base for base, group in groups.items() for model_id in group}
+
+    summarized: dict[str, dict] = {}
+    for row in raw_entries:
+        model_id = row["id"]
+        base = base_of.get(model_id)
+        if base is None:
+            item_out: dict = {"id": model_id, "efforts": []}
+            if row.get("label"):
+                item_out["label"] = row["label"]
+            suffix = model_id.rpartition("-")[2]
+            if suffix in _THINKING_LEVELS:
+                item_out["efforts"] = [suffix]
+            elif config_efforts:
+                item_out["efforts"] = list(config_efforts)
+            summarized[model_id] = item_out
+            continue
+        entry = summarized.setdefault(base, {"id": base, "efforts": []})
+        level = model_id.rpartition("-")[2]
+        if level in _THINKING_LEVELS and level not in entry["efforts"]:
+            entry["efforts"].append(level)
+        if "label" not in entry and row.get("label"):
+            suffix_re = rf"(?:\s*\(\s*{level}\s*\)|[\s_-]+{level})\s*$"
+            cleaned, stripped = re.subn(suffix_re, "", row["label"], flags=re.IGNORECASE)
+            if stripped and cleaned and cleaned != base:
+                entry["label"] = cleaned
+
+    current_model = str(models_obj.get("currentModelId") or "").strip()
+    return {
+        "models": list(summarized.values()),
+        "raw_count": len(raw_entries),
+        "current_model": current_model,
+        "config_efforts": config_efforts,
+    }
+
+
+def fetch_account_models(
+    command: list[str], *, env: dict[str, str], timeout: float = 60.0
+) -> dict:
+    """Probe the signed-in server for live models & thinking efforts (no model inference).
+
+    Sends only ACP ``initialize``, ``session/new``, and a courtesy ``session/close``
+    in a disposable temp cwd, then tears down the child process group cleanly.
+    """
+    if not 0 < timeout <= 3600:
+        raise LoginError("Invalid model discovery timeout.")
+    with tempfile.TemporaryDirectory(prefix="hermes-acp-login-discover-") as discover_cwd:
+        try:
+            proc = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8",
+                errors="replace", bufsize=1, start_new_session=True,
+            )
+        except OSError:
+            raise LoginError("Could not start the official ACP server to fetch models.") from None
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        child_in, child_out, child_err = proc.stdin, proc.stdout, proc.stderr
+
+        responses: queue.Queue[dict | None] = queue.Queue()
+        overflow = threading.Event()
+
+        def pump_stdout() -> None:
+            try:
+                while True:
+                    line = child_out.readline(_MAX_LINE + 1)
+                    if not line:
+                        break
+                    if len(line) > _MAX_LINE or not line.endswith("\n"):
+                        overflow.set()
+                        break
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(payload, dict) and "id" in payload:
+                        responses.put(payload)
+            finally:
+                responses.put(None)
+
+        def drain_stderr() -> None:
+            try:
+                for _raw in child_err:
+                    pass
+            except (OSError, ValueError):
+                pass
+
+        threads = [
+            threading.Thread(target=pump_stdout, daemon=True),
+            threading.Thread(target=drain_stderr, daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+
+        deadline = time.monotonic() + timeout
+
+        def rpc(req_id: int, method_name: str, params: dict) -> dict:
+            try:
+                child_in.write(json.dumps({
+                    "jsonrpc": "2.0", "id": req_id, "method": method_name, "params": params,
+                }) + "\n")
+                child_in.flush()
+            except (OSError, ValueError):
+                raise LoginError(f"ACP server closed before {method_name} completed.") from None
+            while True:
+                if overflow.is_set():
+                    raise LoginError("ACP server output exceeded safety limits.")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LoginError("Model discovery timed out.")
+                try:
+                    msg = responses.get(timeout=remaining)
+                except queue.Empty:
+                    raise LoginError("Model discovery timed out.") from None
+                if msg is None:
+                    raise LoginError(f"ACP server exited before answering {method_name}.")
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg:
+                    raise LoginError(f"ACP server rejected {method_name}.")
+                result = msg.get("result")
+                return result if isinstance(result, dict) else {}
+
+        try:
+            init = rpc(1, "initialize", {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "hermes-antigravity-acp-login", "version": "1"},
+            })
+            if init.get("protocolVersion") not in _SUPPORTED_PROTOCOL_VERSIONS:
+                raise LoginError("ACP server returned an unsupported protocol version.")
+            session_result = rpc(2, "session/new", {"cwd": discover_cwd, "mcpServers": []})
+            sid = str(session_result.get("sessionId") or "").strip()
+            if sid:
+                try:
+                    child_in.write(json.dumps({
+                        "jsonrpc": "2.0", "id": 3, "method": "session/close",
+                        "params": {"sessionId": sid},
+                    }) + "\n")
+                    child_in.flush()
+                except (OSError, ValueError):
+                    pass
+            return _summarize_account_models(session_result)
+        finally:
+            if proc.poll() is None:
+                try:
+                    if os.name == "nt":
+                        proc.terminate()
+                    else:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(timeout=3)
+                except ProcessLookupError:
+                    pass
+                except subprocess.TimeoutExpired:
+                    try:
+                        if os.name == "nt":
+                            proc.kill()
+                        else:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=3)
+                    except (subprocess.TimeoutExpired, ProcessLookupError, OSError):
+                        pass
+                except OSError:
+                    pass
+            for thread in threads:
+                thread.join(timeout=2)
+            try:
+                child_in.close()
+            except (OSError, ValueError):
+                pass
+            for stream, thread in zip((child_out, child_err), threads):
+                if not thread.is_alive():
+                    stream.close()
+
+
+def _format_account_models(summary: dict) -> str:
+    models = summary.get("models") if isinstance(summary.get("models"), list) else []
+    if not models:
+        return "No models were advertised by the server for this account."
+    lines = [f"Available models for signed-in account ({len(models)}):"]
+    for item in models:
+        model_id = str(item.get("id") or "").strip()
+        if not model_id:
+            continue
+        label = str(item.get("label") or "").strip()
+        efforts = item.get("efforts") if isinstance(item.get("efforts"), list) else []
+        desc = f"  - {model_id}"
+        if label and label != model_id:
+            desc += f" ({label})"
+        if efforts:
+            desc += f"  [thinking effort: {', '.join(efforts)}]"
+        lines.append(desc)
+    current_model = str(summary.get("current_model") or "").strip()
+    if current_model:
+        lines.append(f"Server default model: {current_model}")
+    return "\n".join(lines)
+
+
 def _candidate_launch_args(target: Path) -> tuple[tuple[str, ...], ...]:
     """Launcher argument sets this project's installers have shipped.
 
@@ -1247,6 +1636,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="Absolute directory to authenticate into (the isolated home); "
                              "overrides HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME. Created 0700 "
                              "when missing.")
+    parser.add_argument("--fetch-models", dest="fetch_models", action="store_true", default=None,
+                        help="Auto-fetch available models and thinking effort levels after login "
+                             "(default on for unified CLI runtime; opt-in for standalone).")
+    parser.add_argument("--no-fetch-models", dest="fetch_models", action="store_false",
+                        help="Skip post-login model and thinking-effort discovery.")
     args = parser.parse_args(argv)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("Interactive terminal required; unattended login is refused.", file=sys.stderr)
@@ -1312,6 +1706,26 @@ def main(argv: list[str] | None = None) -> int:
               "have completed; check before retrying.", file=sys.stderr)
         return 130
     print("Official ACP authenticate completed. Model inference was not run.")
+    _clear_stale_session_state()
+    should_fetch = (runtime == "cli") if args.fetch_models is None else bool(args.fetch_models)
+    if should_fetch:
+        try:
+            serve_cmd = (
+                _resolve_cli_serve_command()
+                if runtime == "cli"
+                else _resolve_official_command()[0]
+            )
+            summary = fetch_account_models(
+                serve_cmd,
+                env=_child_env(isolated_home=isolated_home),
+                timeout=min(args.timeout, 60.0),
+            )
+            print(_format_account_models(summary))
+        except (LoginError, OSError, ValueError):
+            print(
+                "Note: could not auto-fetch models after login; Hermes will discover "
+                "models and thinking efforts on next open."
+            )
     return 0
 
 

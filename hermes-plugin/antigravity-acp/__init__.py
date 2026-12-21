@@ -68,7 +68,16 @@ def _resolve_launch_command(command: object) -> str | None:
 
 
 def _default_official_command() -> str:
-    """Resolve the user-scoped official launcher without assuming a fixed home."""
+    """Resolve the user-scoped official launcher without assuming a fixed home.
+
+    Since v0.13.0 (issue #211) the default official runtime is the unified CLI
+    (``antigravity-acp-cli``); prefer it when installed in user-local bin, and
+    fall back to the standalone server launcher (``antigravity-acp-official``).
+    """
+    cli_name = "antigravity-acp-cli.cmd" if os.name == "nt" else "antigravity-acp-cli"
+    cli_launcher = Path.home() / ".local" / "bin" / cli_name
+    if cli_launcher.is_file():
+        return str(cli_launcher)
     launcher_name = (
         "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
     )
@@ -178,15 +187,27 @@ def _rate_limit_retries() -> int:
 class AntigravityACPProfile(ProviderProfile):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        # (monotonic_deadline, value); guarded by the GIL for the simple
-        # read/replace pattern used here.
-        self._login_probe_cache: tuple[float, bool] | None = None
-        self._models_cache: tuple[float, list[dict[str, Any]]] | None = None
+        # (monotonic_deadline, auth_epoch, value); guarded by the GIL for the
+        # simple read/replace pattern used here.
+        self._login_probe_cache: tuple[float, str, bool] | None = None
+        self._models_cache: tuple[float, str, list[dict[str, Any]]] | None = None
+
+    def _current_auth_epoch(self) -> str:
+        from .parked._plugin_entry import _auth_epoch_token
+        from .parked._upstream import get_hermes_home, hermes_runtime_present
+
+        owner_home = str(get_hermes_home().resolve()) if hermes_runtime_present() else ""
+        return _auth_epoch_token(owner_home)
+
+    def invalidate_caches(self) -> None:
+        """Clear in-memory login probe and model discovery caches."""
+        self._login_probe_cache = None
+        self._models_cache = None
 
     def _cached_login_probe(self) -> bool | None:
         entry = self._login_probe_cache
-        if entry is not None and time.monotonic() < entry[0]:
-            return entry[1]
+        if entry is not None and time.monotonic() < entry[0] and entry[1] == self._current_auth_epoch():
+            return entry[2]
         return None
 
     def _store_login_probe(self, logged_in: bool) -> None:
@@ -195,6 +216,7 @@ class AntigravityACPProfile(ProviderProfile):
         if logged_in:
             self._login_probe_cache = (
                 time.monotonic() + _LOGIN_TRUE_TTL_SECONDS,
+                self._current_auth_epoch(),
                 True,
             )
 
@@ -384,9 +406,10 @@ class AntigravityACPProfile(ProviderProfile):
         is returned on any failure, including the not-logged-in boundary.
         A fresh cached listing is returned without spawning the server.
         """
+        epoch = self._current_auth_epoch()
         cached = self._models_cache
-        if cached is not None and time.monotonic() < cached[0]:
-            return list(cached[1])
+        if cached is not None and time.monotonic() < cached[0] and cached[1] == epoch:
+            return list(cached[2])
         try:
             client = self.create_client(
                 command=self.process_command,
@@ -437,7 +460,7 @@ class AntigravityACPProfile(ProviderProfile):
                 continue
             _add(entry.get("modelId"), entry.get("name"), "surface: session models")
         if rows:
-            self._models_cache = (time.monotonic() + _MODELS_TTL_SECONDS, list(rows))
+            self._models_cache = (time.monotonic() + _MODELS_TTL_SECONDS, epoch, list(rows))
         return rows or None
 
 

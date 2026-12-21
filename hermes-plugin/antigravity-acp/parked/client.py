@@ -62,7 +62,16 @@ def thinking_level(reasoning_effort: Any, source_env: Mapping[str, str] | None =
 
 
 def _default_official_command() -> str:
-    """Resolve the user-scoped official launcher without assuming a fixed home."""
+    """Resolve the user-scoped official launcher without assuming a fixed home.
+
+    Since v0.13.0 (issue #211) the default official runtime is the unified CLI
+    (``antigravity-acp-cli``); prefer it when installed in user-local bin, and
+    fall back to the standalone server launcher (``antigravity-acp-official``).
+    """
+    cli_name = "antigravity-acp-cli.cmd" if os.name == "nt" else "antigravity-acp-cli"
+    cli_launcher = Path.home() / ".local" / "bin" / cli_name
+    if cli_launcher.is_file():
+        return str(cli_launcher)
     launcher_name = (
         "antigravity-acp-official.cmd" if os.name == "nt" else "antigravity-acp-official"
     )

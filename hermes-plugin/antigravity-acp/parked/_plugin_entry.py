@@ -14,10 +14,13 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from providers import register_provider
@@ -34,6 +37,46 @@ from .client import (
 
 _DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
 _DISCOVERY_TTL_MAX_SECONDS = 86400.0
+_LOGIN_TRUE_TTL_SECONDS = 300.0
+_PROBE_TIMEOUT_DEFAULT_SECONDS = 60.0
+_ACP_AUTH_REQUIRED_ERROR_CODE = -32000
+_AUTH_EPOCH_FILENAME = "antigravity-acp-auth-epoch"
+
+
+def _resolve_launch_command(command: object) -> str | None:
+    """Resolve a profile ``process_command`` to an executable, or None."""
+    name = str(command or "").strip()
+    if not name:
+        return None
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / name
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
+def _auth_epoch_token(owner_home: str, source_env: Mapping[str, str] | None = None) -> str:
+    """Read the non-secret auth-epoch marker bumped by ``login.py`` on re-login."""
+    env_view = source_env if source_env is not None else os.environ
+    resolved_home = str(owner_home or "").strip()
+    if not resolved_home:
+        hermes_home = str(env_view.get("HERMES_HOME", "") or "").strip()
+        if hermes_home:
+            resolved_home = os.path.expandvars(os.path.expanduser(hermes_home))
+    if resolved_home:
+        path = Path(resolved_home) / "cache" / _AUTH_EPOCH_FILENAME
+    else:
+        xdg_state = str(env_view.get("XDG_STATE_HOME", "") or "").strip()
+        state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+        path = state_root / "hermes-antigravity-acp" / _AUTH_EPOCH_FILENAME
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8")[:64].strip()
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _discovery_ttl(source_env: Mapping[str, str] | None = None) -> float:
@@ -212,70 +255,66 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         client_kwargs.setdefault("launch_env", dict(self._declared_launch_env))
         return AntigravityAcpMcpClient(**client_kwargs)
 
-    def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
-        """The bound account's live ``models.availableModels`` from one ``session/new`` — no inference.
-
-        Mirrors the standalone antigravity-acp profile's contract: server rows only, ``None`` on any
-        failure (the picker then shows ``fallback_models``, which is intentionally empty — an
-        unverified model is never offered). A fresh cached listing answers without spawning the server;
-        the cache is keyed by the resolved launcher, so repointing the launcher invalidates it.
-        With ``collapse_effort_models`` on, effort sibling ids are listed as one base-id row.
-        """
-        rows = self._server_model_rows()
-        if rows and _plugin_config.collapse_effort_models():
-            return _collapse_effort_rows(rows)
-        return rows
-
-    def _server_model_rows(self) -> list[dict[str, Any]] | None:
-        try:
-            raw_env = _profile_raw_env()
-            launcher_command = _configured_command(raw_env) or self.process_command
-            raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
-                command=launcher_command, args=tuple(self.process_args), raw_env=raw_env
-            )
-        except Exception:  # noqa: BLE001 - discovery must fail closed on broken profile policy
-            return None
-        launcher = (launcher_command, tuple(self.process_args))
-        cache_key = (owner_home, isolated_home, launcher)
+    def invalidate_caches(self) -> None:
+        """Clear in-memory model discovery and login-probe caches (e.g. after account switch)."""
         cache_lock = getattr(self, "_models_cache_lock", None)
-        if cache_lock is None:
-            cache_lock = threading.Lock()
-            self._models_cache_lock = cache_lock
-        with cache_lock:
-            cache_map = getattr(self, "_models_cache", None)
-            if not isinstance(cache_map, dict):
-                cache_map = {}
-                self._models_cache = cache_map
-            cached = cache_map.get(cache_key)
-            if cached is not None and time.monotonic() < cached[0]:
-                return list(cached[1])
-        try:
-            from .acp_connection import AcpConnection
+        if cache_lock is not None:
+            with cache_lock:
+                self._models_cache = {}
+                self._login_probe_cache = {}
+        else:
+            self._models_cache = {}
+            self._login_probe_cache = {}
 
-            # Discovery spawns carry the declared mux env too, so the picker
-            # surface comes from the same runtime selection as traffic (issue #212).
-            declared_mux_env = (
-                _declared_mux_env(launcher[0], list(launcher[1]), self._declared_launch_env) or None
+    def _login_command(self) -> list[str]:
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve().parents[1] / "login.py"),
+            "--method",
+            "oauth-personal",
+        ]
+        own_cmd = _configured_command() or self.process_command
+        base = os.path.basename(str(own_cmd or "").strip()).lower()
+        if base.startswith("antigravity-acp-official"):
+            cmd.extend(["--runtime", "standalone"])
+        return cmd
+
+    def _probe_session_models(
+        self,
+        *,
+        launcher: tuple[str, tuple[str, ...]],
+        child_env: dict[str, str],
+        timeout_seconds: float = 90.0,
+    ) -> list[dict[str, Any]]:
+        from .acp_connection import AcpConnection
+
+        # Discovery spawns carry the declared mux env too, so the picker
+        # surface comes from the same runtime selection as traffic (issue #212).
+        declared_mux_env = (
+            _declared_mux_env(launcher[0], list(launcher[1]), self._declared_launch_env) or None
+        )
+        init_timeout = min(60.0, max(1.0, float(timeout_seconds)))
+        with tempfile.TemporaryDirectory(prefix="hermes-acp-discover-") as discover_cwd:
+            conn = AcpConnection(
+                launcher[0],
+                list(launcher[1]),
+                discover_cwd,
+                base_env=child_env,
+                mux_env=declared_mux_env,
             )
-            with tempfile.TemporaryDirectory(prefix="hermes-acp-discover-") as discover_cwd:
-                conn = AcpConnection(
-                    launcher[0],
-                    list(launcher[1]),
-                    discover_cwd,
-                    base_env=child_env,
-                    mux_env=declared_mux_env,
+            conn.start()
+            try:
+                conn.initialize(timeout=init_timeout)
+                sess = conn.request(
+                    "session/new",
+                    {"cwd": conn.cwd, "mcpServers": []},
+                    timeout=float(timeout_seconds),
                 )
-                conn.start()
-                try:
-                    conn.initialize(timeout=60.0)
-                    sess = conn.request("session/new", {"cwd": conn.cwd, "mcpServers": []}, timeout=90.0)
-                    sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
-                    if sid:
-                        conn.close_session(sid)  # ACP v1 courtesy before the process teardown
-                finally:
-                    conn.close()
-        except Exception:  # noqa: BLE001 - discovery failure must fail closed, never fake a picker
-            return None
+                sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
+                if sid:
+                    conn.close_session(sid)  # ACP v1 courtesy before the process teardown
+            finally:
+                conn.close()
         models = sess.get("models") if isinstance(sess, dict) else None
         entries = models.get("availableModels") if isinstance(models, dict) else None
         rows: list[dict[str, Any]] = []
@@ -294,6 +333,155 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             if label and label != model_id:
                 row["label"] = label
             rows.append(row)
+        return rows
+
+    def _probe_login_state(self, *, timeout_seconds: float | None = None) -> bool:
+        """True when a fresh server session opens; False on the auth boundary."""
+        raw_env = _profile_raw_env()
+        launcher_command = _configured_command(raw_env) or self.process_command
+        raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
+            command=launcher_command, args=tuple(self.process_args), raw_env=raw_env
+        )
+        launcher = (launcher_command, tuple(self.process_args))
+        auth_epoch = _auth_epoch_token(owner_home, raw_env)
+        cache_key = (owner_home, isolated_home, launcher, auth_epoch)
+        cache_lock = getattr(self, "_models_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = threading.Lock()
+            self._models_cache_lock = cache_lock
+        with cache_lock:
+            probe_map = getattr(self, "_login_probe_cache", None)
+            if not isinstance(probe_map, dict):
+                probe_map = {}
+                self._login_probe_cache = probe_map
+            cached = probe_map.get(cache_key)
+            if cached is not None and time.monotonic() < cached[0]:
+                return cached[1]
+        if timeout_seconds is None:
+            timeout_seconds = _plugin_config.resolve_float(
+                "probe_timeout_seconds",
+                "HERMES_ANTIGRAVITY_ACP_PROBE_TIMEOUT_SECONDS",
+                _PROBE_TIMEOUT_DEFAULT_SECONDS,
+                exclusive_minimum=0.0,
+                source_env=raw_env,
+            )
+        try:
+            rows = self._probe_session_models(
+                launcher=launcher,
+                child_env=child_env,
+                timeout_seconds=timeout_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 — classify the auth boundary only
+            code = getattr(exc, "code", None)
+            message = str(exc)
+            if (
+                code == _ACP_AUTH_REQUIRED_ERROR_CODE
+                or f"code={_ACP_AUTH_REQUIRED_ERROR_CODE}" in message
+                or "Authentication required" in message
+            ):
+                return False
+            raise
+        with cache_lock:
+            probe_map = getattr(self, "_login_probe_cache", None)
+            if not isinstance(probe_map, dict):
+                probe_map = {}
+                self._login_probe_cache = probe_map
+            probe_map[cache_key] = (time.monotonic() + _LOGIN_TRUE_TTL_SECONDS, True)
+            if rows:
+                cache_map = getattr(self, "_models_cache", None)
+                if not isinstance(cache_map, dict):
+                    cache_map = {}
+                    self._models_cache = cache_map
+                cache_map[cache_key] = (time.monotonic() + _discovery_ttl(raw_env), list(rows))
+        return True
+
+    def setup_status(self, **kwargs: Any) -> dict[str, Any] | None:
+        """Generic plugin-flow status: official server presence + live login state."""
+        own_cmd = _configured_command() or self.process_command
+        launcher = _resolve_launch_command(own_cmd)
+        available = launcher is not None or str(self.base_url or "").startswith("acp+tcp://")
+        detail = (
+            "The official Antigravity ACP server has not been installed yet; "
+            "run the hermes-antigravity-acp installer first."
+            if not available
+            else ""
+        )
+        logged_in = False
+        if available:
+            try:
+                logged_in = self._probe_login_state()
+            except Exception:
+                return {
+                    "available": True,
+                    "logged_in": False,
+                    "plan": "",
+                    "detail": (
+                        "The official ACP server did not answer a status probe; "
+                        "inspect the server installation manually before retrying."
+                    ),
+                    "login_command": self._login_command(),
+                }
+            if not logged_in:
+                detail = (
+                    "Not signed in to Google through the official Antigravity ACP "
+                    "server; run the login command once to sign in to the isolated "
+                    "home (existing credentials are never copied)"
+                )
+        return {
+            "available": available,
+            "logged_in": logged_in,
+            "plan": "",
+            "detail": detail,
+            "login_command": self._login_command(),
+        }
+
+    def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
+        """The bound account's live ``models.availableModels`` from one ``session/new`` — no inference.
+
+        Mirrors the standalone antigravity-acp profile's contract: server rows only, ``None`` on any
+        failure (the picker then shows ``fallback_models``, which is intentionally empty — an
+        unverified model is never offered). A fresh cached listing answers without spawning the server;
+        the cache is keyed by the resolved launcher and auth epoch, so repointing the launcher or
+        re-authenticating invalidates it.
+        With ``collapse_effort_models`` on, effort sibling ids are listed as one base-id row.
+        """
+        rows = self._server_model_rows()
+        if rows and _plugin_config.collapse_effort_models():
+            return _collapse_effort_rows(rows)
+        return rows
+
+    def _server_model_rows(self) -> list[dict[str, Any]] | None:
+        try:
+            raw_env = _profile_raw_env()
+            launcher_command = _configured_command(raw_env) or self.process_command
+            raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
+                command=launcher_command, args=tuple(self.process_args), raw_env=raw_env
+            )
+        except Exception:  # noqa: BLE001 - discovery must fail closed on broken profile policy
+            return None
+        launcher = (launcher_command, tuple(self.process_args))
+        auth_epoch = _auth_epoch_token(owner_home, raw_env)
+        cache_key = (owner_home, isolated_home, launcher, auth_epoch)
+        cache_lock = getattr(self, "_models_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = threading.Lock()
+            self._models_cache_lock = cache_lock
+        with cache_lock:
+            cache_map = getattr(self, "_models_cache", None)
+            if not isinstance(cache_map, dict):
+                cache_map = {}
+                self._models_cache = cache_map
+            cached = cache_map.get(cache_key)
+            if cached is not None and time.monotonic() < cached[0]:
+                return list(cached[1])
+        try:
+            rows = self._probe_session_models(
+                launcher=launcher,
+                child_env=child_env,
+                timeout_seconds=90.0,
+            )
+        except Exception:  # noqa: BLE001 - discovery failure must fail closed, never fake a picker
+            return None
         if not rows:
             return None
         with cache_lock:
@@ -306,6 +494,27 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         if not rows:
             return None
         return [str(row["id"]) for row in rows if row.get("id")] or None
+
+    def _setup_reasoning_efforts(self, model: str) -> tuple[str, ...] | None:
+        """Live thinking effort levels for *model* in Hermes ``setup`` / ``model`` pickers."""
+        from .session import THINKING_LEVELS, effort_groups
+
+        target = str(model or "").strip()
+        if not target:
+            return None
+        rows = self._server_model_rows()
+        if not rows:
+            return None
+        groups = effort_groups([row["id"] for row in rows])
+        siblings = groups.get(target)
+        if siblings is None:
+            base, _, _suffix = target.rpartition("-")
+            siblings = groups.get(base) if base else None
+        if not siblings:
+            return None
+        offered = {s.rpartition("-")[2] for s in siblings if "-" in s}
+        levels = tuple(lv for lv in THINKING_LEVELS if lv in offered)
+        return levels or None
 
     def build_api_kwargs_extras(self, *, reasoning_config: dict | None = None, **_: Any) -> tuple[dict, dict]:
         """Hermes' reasoning effort reaches the client as ``reasoning_effort`` (mapped to agy's thinking level)."""
@@ -369,5 +578,6 @@ def register_parked_profiles(
         fallback_models=(),
     )
     default._declared_launch_env = dict(stored_launch_env or {})
+    default.setup_reasoning_efforts = default._setup_reasoning_efforts
     register_provider(default)
     return default
