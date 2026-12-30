@@ -580,4 +580,160 @@ def register_parked_profiles(
     default._declared_launch_env = dict(stored_launch_env or {})
     default.setup_reasoning_efforts = default._setup_reasoning_efforts
     register_provider(default)
+    _install_acp_prompt_suggestion_hook()
     return default
+
+
+_ACP_PROVIDER_NAMES = frozenset({
+    "antigravity-acp",
+    "antigravity-cli",
+    "agy",
+    "antigravity",
+    "agy-acp",
+    "antigravity-official-acp",
+    "antigravity-acp-mcp",
+    "agy-mcp",
+    "antigravity-acp-replay",
+    "agy-replay",
+    "antigravity-replay",
+})
+_SUGGESTION_TAIL_TURNS = 6
+_SUGGESTION_MAX_MSG_CHARS = 1500
+_SUGGESTION_TIMEOUT_S = 20.0
+
+
+def _is_acp_agent(agent: Any) -> bool:
+    provider = str(getattr(agent, "provider", "") or "").strip().lower()
+    base_url = str(getattr(agent, "base_url", "") or "").strip().lower()
+    return provider in _ACP_PROVIDER_NAMES or base_url.startswith("acp://antigravity")
+
+
+def _build_suggestion_messages(
+    messages: list[dict[str, Any]], prompt_text: str, msg_text_fn: Any,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = str(msg_text_fn(msg) or "").strip()
+        if not text:
+            continue
+        if len(text) > _SUGGESTION_MAX_MSG_CHARS:
+            text = text[:_SUGGESTION_MAX_MSG_CHARS] + "…"
+        if merged and merged[-1]["role"] == role:
+            combined = f"{merged[-1]['content']}\n\n{text}"
+            merged[-1]["content"] = combined[-_SUGGESTION_MAX_MSG_CHARS:]
+        else:
+            merged.append({"role": role, "content": text})
+    tail = merged[-_SUGGESTION_TAIL_TURNS:]
+    if tail and tail[0]["role"] == "assistant":
+        tail = tail[1:]
+    return [
+        {
+            "role": "system",
+            "content": (
+                "Predict the user's next message in their own voice and language. "
+                "Reply with one short plain-text line only, no tools, no quotes, no preamble."
+            ),
+        },
+        *tail,
+        {"role": "user", "content": prompt_text},
+    ]
+
+
+def _predict_via_acp(capture: Any, ps: Any) -> str | None:
+    from .client import _default_command, _registry
+
+    parent = capture.parent_ref()
+    if parent is None:
+        return None
+    if capture.turn_id != getattr(parent, "_current_turn_id", None):
+        return None
+    client = getattr(parent, "client", None)
+    raw_env = _profile_raw_env()
+    default_cmd, default_args = _default_command(raw_env)
+    command = _configured_command(raw_env) or getattr(client, "_command", None) or default_cmd
+    args = list(getattr(client, "_args", None) or default_args)
+    launch_env = dict(getattr(client, "_launch_env", None) or {})
+    raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
+        command=command, args=args, raw_env=raw_env,
+    )
+    reg = _registry(
+        command,
+        args,
+        owner_home=owner_home,
+        isolated_home=isolated_home,
+        base_env=child_env,
+        source_env=raw_env,
+        launch_env=launch_env,
+    )
+    # shortcut: spawns a stateless ACP child per turn (~2-5s) because parked sessions cannot fork; route to auxiliary_client if latency or quota matters.
+    guest = reg.guest()
+    guest.max_failovers = 0
+    token = threading.Event()
+    timer = threading.Timer(_SUGGESTION_TIMEOUT_S, lambda: guest.cancel(token))
+    timer.daemon = True
+    timer.start()
+    try:
+        model = str(getattr(parent, "model", "") or "").strip() or None
+        req_messages = _build_suggestion_messages(capture.messages, ps.PROMPT, ps._message_text)
+        result = guest.run(req_messages, None, model, token, thinking="low")
+        raw_text = str(result.get("text") or "").strip() or None
+    except Exception:
+        logger.debug("acp prompt suggestion failed", exc_info=True)
+        return None
+    finally:
+        timer.cancel()
+        guest.close()
+    suggestion, why = ps._rejection(raw_text, capture.messages)
+    if why:
+        logger.info("prompt suggestion dropped (%s, %d chars)", why, len(raw_text or ""))
+    return suggestion
+
+
+def _sync_gateway_predict_ref(ps: Any) -> None:
+    sps = sys.modules.get("gateway.session_prompt_suggestion")
+    if sps is not None and getattr(sps, "predict", None) is getattr(ps, "_acp_orig_predict", None):
+        sps.predict = ps.predict
+
+
+def _install_acp_prompt_suggestion_hook() -> bool:
+    """Enable Hermes next-prompt suggestions on Antigravity ACP via stateless tail prediction."""
+    try:
+        import agent.prompt_suggestion as ps
+    except Exception:
+        return False
+    if getattr(ps, "_acp_prompt_suggestion_patched", False):
+        _sync_gateway_predict_ref(ps)
+        return True
+    orig_worth = getattr(ps, "_worth_predicting", None)
+    orig_predict = getattr(ps, "predict", None)
+    if not callable(orig_worth) or not callable(orig_predict):
+        return False
+
+    def _worth_predicting_acp(agent: Any, messages: list[dict[str, Any]]) -> bool:
+        if _is_acp_agent(agent):
+            if not messages:
+                return False
+            last = messages[-1]
+            if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+                return False
+            return bool(ps._message_text(last))
+        return orig_worth(agent, messages)
+
+    def _predict_acp(capture: Any) -> str | None:
+        parent = capture.parent_ref()
+        if parent is not None and _is_acp_agent(parent):
+            return _predict_via_acp(capture, ps)
+        return orig_predict(capture)
+
+    ps._acp_orig_worth_predicting = orig_worth
+    ps._acp_orig_predict = orig_predict
+    ps._worth_predicting = _worth_predicting_acp
+    ps.predict = _predict_acp
+    ps._acp_prompt_suggestion_patched = True
+    _sync_gateway_predict_ref(ps)
+    return True

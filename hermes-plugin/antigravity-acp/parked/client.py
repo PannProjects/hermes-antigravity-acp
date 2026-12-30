@@ -320,6 +320,11 @@ class AntigravityAcpMcpClient:
         self._inflight_lock = threading.Lock()
         self.is_closed = False
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=_DualModeCompletionCreate(self)))
+        try:
+            from ._plugin_entry import _install_acp_prompt_suggestion_hook
+            _install_acp_prompt_suggestion_hook()
+        except Exception:  # noqa: BLE001 - never block client construction outside Hermes
+            pass
 
     def _create_chat_completion(self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None,
                                 tools: list[dict[str, Any]] | None = None, stream: bool = False,
