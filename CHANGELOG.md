@@ -4,6 +4,26 @@ Tagged releases also ship as GitHub Releases carrying the same notes; this
 file starts at v0.13.0 because that release switched the default official
 runtime.
 
+## Unreleased (Fork)
+
+### Hermes next-prompt suggestions, account switching & docs refresh
+
+- **2026-12-30 — Hermes next-prompt suggestions (Parked-MCP):** Hooked
+  `agent.prompt_suggestion` in `parked/_plugin_entry.py` and `parked/client.py`
+  so Hermes follow-up prompt suggestions run through Antigravity ACP using
+  trimmed recent user/assistant turns, no tool declarations, and a bounded 20s
+  timeout (`tests/test_acp_prompt_suggestion.py`).
+- **2026-12-21 — Account switching & post-login live discovery:** Updated
+  `login.py` to support switching accounts cleanly and automatically fetching
+  available models and thinking-effort levels after sign-in
+  (`--no-fetch-models` to skip), with auth-epoch cache invalidation across
+  provider profiles and default unified-CLI launcher preference
+  (`antigravity-acp-cli`) (`tests/test_login_account_switch_and_discovery.py`).
+- **2026-12-21 — Bilingual README & CLI `1.5.32` doc sync (upstream #266):**
+  Added Bahasa Indonesia documentation (`README.id.md`), streamlined
+  `README.md` with an inline changelog overview, and aligned remaining `1.5.29`
+  CLI references to `1.5.32`.
+
 ## v0.13.6 — 2026-12-20
 
 ### Active-profile-bound usage reads and hidden paste input

@@ -1,110 +1,53 @@
 # hermes-antigravity-acp
 
-> **Language / Bahasa:** **English** | [Bahasa Indonesia (README.id.md)](README.id.md)
+> **Language:** **English** · [Bahasa Indonesia](README.id.md)
 
 [![Release](https://img.shields.io/github/v/release/PannProjects/hermes-antigravity-acp)](https://github.com/PannProjects/hermes-antigravity-acp/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/PannProjects/hermes-antigravity-acp/ci.yml?label=CI)](https://github.com/PannProjects/hermes-antigravity-acp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Use Google's **official Antigravity ACP server** as a model provider for
-[Hermes Agent](https://github.com/NousResearch/hermes-agent) over standard
-ACP v1 JSON-RPC (stdio). No Hermes Core patch, TUI scraping, or custom OAuth
-reimplementation is required.
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) over standard ACP v1
+JSON-RPC (stdio) — no Hermes Core patch, TUI scraping, or custom OAuth required.
 
-- **Hermes-owned tools (Parked-MCP default):** native execution is never auto-approved; tool calls park until Hermes executes and returns them.
-- **Live model & effort discovery:** discovers models and thinking-effort levels directly from the official server (no hardcoded fallback catalog).
-- **Isolated home by default:** keeps vendor `.gemini` state separate from your regular home directory.
-- **Cross-platform standalone installer:** SHA-256 verified downloads from `dl.google.com`, explicit install/update/verify/delete lifecycle, no self-update.
-- **One provider package:** `antigravity-acp` (Parked-MCP, default) and `antigravity-acp-replay` (Replay, opt-in).
+[Quick Start](#5-minute-quick-start) · [Sign In](#2-sign-in) · [Changelog](#changelog) · [Configuration](#configuration) · [Docs](#documentation)
+
+- **Hermes-owned tools (Parked-MCP default):** native execution is not auto-approved; MCP tool calls park until Hermes executes and returns them.
+- **Live model & effort discovery:** reads available models and thinking-effort levels straight from the official server (no hardcoded fallback list).
+- **Next-prompt suggestions:** powers Hermes follow-up prompt suggestions directly over Antigravity ACP.
+- **Isolated home by default:** keeps vendor `.gemini` state separate from your regular user home directory.
+- **Cross-platform standalone installer:** SHA-256 verified downloads from `dl.google.com`, explicit lifecycle (`install`/`update`/`status`/`verify`/`delete`), no self-update.
 
 ![How Hermes connects to the official Antigravity ACP server](docs/images/how-it-works.svg)
 
 ---
 
-## Fresh Install Guide (Step-by-Step from Zero)
+## 5-minute Quick Start
 
-Follow this section if you are installing **hermes-antigravity-acp** on a fresh
-machine with no prior Antigravity ACP setup.
+**Requirements:** Hermes Agent `>=0.21.6` (stable baseline `v1.0.0`), Python 3, Git, and Linux (`x86_64`/`aarch64`), macOS (`arm64`), or Windows (`x64`/`arm64`). No Docker, `sudo`, account mux, or Hermes fork needed.
 
-### Prerequisites
-
-Make sure you have:
-- **Hermes Agent `>=0.21.6`** installed and working (stable baseline `v1.0.0`).
-- **Python 3** and **Git**.
-- **Supported OS:** Linux (`x86_64`, `aarch64`), macOS (`arm64`), or Windows (`x64`, `arm64`).
-- **Outbound HTTPS** to `dl.google.com` (needed only during the explicit install step).
-- No Docker, `sudo`, account mux, or Hermes fork is required.
-
-### Step 1 — Clone the Repository
+### 1. Clone and install
 
 **Linux / macOS:**
 
 ```bash
-# Latest main (recommended for this fork)
 git clone https://github.com/PannProjects/hermes-antigravity-acp.git
+# Or pin the v0.13.6 release tag:
+# git clone --branch v0.13.6 https://github.com/PannProjects/hermes-antigravity-acp.git
 cd hermes-antigravity-acp
 
-# Or pin to the v0.13.6 release tag
-git clone --branch v0.13.6 https://github.com/PannProjects/hermes-antigravity-acp.git
-cd hermes-antigravity-acp
-```
-
-**Windows (Command Prompt / PowerShell):**
-
-```cmd
-git clone https://github.com/PannProjects/hermes-antigravity-acp.git
-cd hermes-antigravity-acp
-```
-
-### Step 2 — Run the Fresh Installer
-
-This downloads Google's official **unified CLI runtime (`1.5.32`)**, verifies
-its SHA-256 checksum before extraction, installs the managed launcher, and
-registers the `antigravity-acp` provider into your Hermes home (`~/.hermes` by
-default).
-
-**Linux / macOS:**
-
-```bash
 python3 scripts/install_acp.py install
-```
-
-**Windows:**
-
-Double-click [`install-windows.cmd`](install-windows.cmd) or run it from Command Prompt:
-
-```cmd
-install-windows.cmd
-```
-
-*(Optional flags for `scripts/install_acp.py install`)*:
-- `--hermes-home /path/to/.hermes` — install into a non-default Hermes home.
-- `--all-profiles` — also install the provider into every named profile under your Hermes home.
-- `--runtime standalone` — opt out of the default unified CLI (`1.5.32`) and install the pinned standalone ACP server (`1.5.2`) instead (see [docs/opt-in-cli-runtime.md](docs/opt-in-cli-runtime.md)).
-
-### Step 3 — Check Status and Verify (Credential-Free)
-
-Confirm the binary, launcher, and plugin manifest are healthy and pass an
-unauthenticated ACP `initialize` handshake:
-
-```bash
 python3 scripts/install_acp.py status
 python3 scripts/install_acp.py verify
 ```
 
-Optional Hermes plugin admission check from the checkout:
+**Windows:** clone the repo and run [`install-windows.cmd`](install-windows.cmd) (double-click or Command Prompt).
 
-```bash
-hermes plugins validate hermes-plugin/antigravity-acp --install-deps
-```
+Useful install flags: `--hermes-home /path/to/.hermes` · `--all-profiles` · `--runtime standalone` (opt out of unified CLI `1.5.32` and use standalone server `1.5.2`).
 
-> **Verification scope:** `verify` sends one unauthenticated `initialize` request with no credentials or prompts. It confirms binary & protocol handshake only — it does not prove authentication or model inference. There is no published end-to-end authentication or inference result for v0.13.6. Because `verify` spawns Google's proprietary binary without a filesystem sandbox, vendor-side file behavior is outside this repo's guarantees (see [docs/data-and-permissions.md](docs/data-and-permissions.md)).
+### 2. Sign in
 
-### Step 4 — Sign In (Attended Official Login)
-
-Before signing in, read [Terms and Authentication Boundary](#important-personal-antigravity-oauth-and-third-party-harnesses).
-
-Run the attended login driver from an interactive terminal (or let `hermes model` prompt you inline):
+Read [Terms & Authentication Boundary](#important-personal-antigravity-oauth-and-third-party-harnesses) before signing in.
 
 **Linux / macOS:**
 
@@ -118,139 +61,153 @@ python3 ~/.hermes/plugins/model-providers/antigravity-acp/login.py
 py -3 "%LOCALAPPDATA%\hermes\plugins\model-providers\antigravity-acp\login.py"
 ```
 
-What happens during login:
-1. The official unified CLI runs its TTY-free paste-code sign-in flow inside the plugin's isolated home (`<HERMES_HOME>/plugin-data/antigravity-acp/isolated-home`).
-2. After login succeeds, it automatically fetches and prints your account's available models and thinking-effort levels (`--no-fetch-models` to skip).
-3. To switch accounts later, simply re-run `login.py`.
+The login driver runs the official CLI paste-code sign-in inside the isolated home, then fetches your account's live models and thinking-effort levels (`--no-fetch-models` to skip). Re-run `login.py` anytime to switch accounts.
 
-### Step 5 — Select Antigravity ACP in Hermes
+### 3. Select in Hermes
 
-1. Start or reload **Hermes**.
-2. Open the provider/model selector (e.g., `hermes model`) and choose **Antigravity ACP** (`antigravity-acp`).
-3. Pick one of the server-advertised models and start chatting.
+Start or reload Hermes, open `hermes model`, and choose **Antigravity ACP** (`antigravity-acp`).
 
-### Updating or Uninstalling Later
+### 4. Update or uninstall later
 
 ```bash
-# Update server & provider from a newer checkout
 python3 scripts/install_acp.py update
-
-# Clean uninstall (removes standalone-installed server, launcher, and provider)
 python3 scripts/install_acp.py delete
 ```
 
-Full lifecycle reference: [docs/quick-start.md](docs/quick-start.md).
+<details>
+<summary>Verification scope, plugin validation & boundary notes</summary>
+
+Optional Hermes plugin admission validation from the checkout:
+
+```bash
+hermes plugins validate hermes-plugin/antigravity-acp --install-deps
+```
+
+- **What is verified:** the hosted clean-room runs the install and handshake route (see [historical evidence](docs/official-server-1.4.4-clean-room-e2e-2026-11-07.md)). There is no published end-to-end authentication or inference result for v0.13.6.
+- **Harness behavior (observable, ours):** `verify` requires no credentials, its own code reads no credential stores, and the probe sends one unauthenticated `initialize` with no auth method, no prompt, and no credential material.
+- **Vendor behavior (not observed, no claim):** `verify` starts Google's proprietary server with the caller's environment and no filesystem sandbox, so what that binary reads or writes under your account is not observable from this repository — it is neither claimed nor excluded here (see [docs/data-and-permissions.md](docs/data-and-permissions.md)).
+
+</details>
 
 ---
 
-## Status at a Glance
+## Changelog
+
+Full release notes: [CHANGELOG.md](CHANGELOG.md).
+
+### Unreleased (Fork)
+
+- **2026-12-30 — Hermes next-prompt suggestions:** Enabled Hermes follow-up prompt predictions over Antigravity ACP (`parked/_plugin_entry.py`, `parked/client.py`).
+- **2026-12-21 — Account switching & live discovery:** Added `login.py` account switch flow with post-login live model/thinking-effort discovery (`--no-fetch-models`), auth-epoch cache invalidation, and default `antigravity-acp-cli` preference.
+- **2026-12-21 — Bilingual README & CLI `1.5.32` doc sync:** Added [README.id.md](README.id.md), simplified README layout with changelog, and synced stale `1.5.29` CLI references to `1.5.32`.
+
+### Recent Tagged Releases
+
+| Version | Date | Highlights |
+|---|---|---|
+| `v0.13.6` | 2026-12-20 | Active-profile-bound `usage --json` reads; hidden TTY `getpass` paste-code input (`#264`). |
+| `v0.13.5` | 2026-12-20 | Rebased Parked usage fallback from occupancy anchors (`#259`); held-call prefix-drift replay (`#260`). |
+| `v0.13.4` | 2026-12-19 | Stopped teardown races masking auth/quota errors (`#255`); Parked inline audio (`#249`); Replay video cleanup (`#251`). |
+| `v0.13.3` | 2026-12-18 | Multimodal media contract docs (`#245`); versionless launcher resolution in mux (`#246`); zero-tool routing note (`#244`). |
+| `v0.13.2` | 2026-12-17 | Classified unified-CLI in-band `"Individual quota reached."` digests for cooldown/failover (`#242`). |
+| `v0.13.1` | 2026-12-17 | Bumped pinned unified CLI to `1.5.32` (`#236`); synced Hermes namespace snapshot (`#239`). |
+| `v0.13.0` | 2026-12-16 | Unified Antigravity CLI became default runtime (standalone `1.5.2` opt-out); live thought streaming, occupancy anchor (`#219`), `/usage` hooks (`#220`). |
+
+---
+
+## Status at a glance
 
 | Topic | Status |
 |---|---|
-| Current release | [v0.13.6](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.6), default unified CLI `1.5.32`; standalone opt-out ACP server `1.5.2` |
-| Hermes | `>=0.21.6` CI-proven floor; stable baseline `v1.0.0` |
+| Current release | [v0.13.6](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.13.6) — default unified CLI `1.5.32`; opt-out standalone ACP server `1.5.2` |
+| Hermes | `>=0.21.6` CI-proven floor (stable baseline `v1.0.0`) |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
-| Catalog (checked 2026-12-18) | Listed for Linux, macOS, and Windows at `0.12.3`; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) |
-| Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
-| Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
-| Usage | Both engines return only an adapter-local token estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. An on-demand profile hook queries only the active profile's managed CLI with `usage --json`. |
+| Catalog | Listed for Linux, macOS, and Windows at `0.12.3` ([official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml)) |
+| Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction; no self-update or redistribution |
+| Validation & usage | Credential-free CI does not validate authentication or real inference (an earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release). Both engines return only an adapter-local estimate in `completion.usage`; `/quota` is unavailable (active-profile `usage --json` hook only). |
 
 ---
 
-## Alternative Path: Hermes Plugin Catalog Install
+## Configuration
 
-If you prefer installing the provider via Hermes' built-in catalog instead of the standalone combined installer:
-
-1. Install the provider plugin via Hermes (installs no Google binary):
-   ```bash
-   hermes plugins install antigravity-acp-provider
-   ```
-2. Check the [official catalog entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml), check out this repository at that entry's exact `sha` (not `main`), and run the **server-only** installer:
-   ```bash
-   python3 scripts/install_official.py
-   ```
-
-> Do **not** run `scripts/install_acp.py install` on top of a catalog install; use `install_official.py` (`--status`, `--verify`, `--uninstall`) for the server and `hermes plugins` for the provider.
-
----
-
-## Important: Personal Antigravity OAuth and Third-Party Harnesses
-
-Google's [Antigravity Terms](https://antigravity.google/terms) restrict
-third-party use of personal Antigravity OAuth and describe account suspension
-or termination for breaches. The [FAQ](https://www.antigravity.google/docs/faq/)
-recommends Gemini Enterprise or Google AI Studio API keys for third-party
-coding agents. Organizational access requires the applicable administrator grant.
-
-The official ACP server advertising an auth method does **not** prove that the
-method is permitted in a third-party client. Do not treat a personal
-subscription as a third-party API substitute or use account rotation to evade
-quotas. This project does not automate personal OAuth or hold Google
-credentials. See [terms and licensing](docs/terms-and-licensing.md).
-
----
-
-## Provider Engines & Configuration
-
-### Engines: Parked-MCP (Default) and Replay (Opt-In)
+### Engines
 
 | Provider ID | Engine | Registration |
 |---|---|---|
-| `antigravity-acp` | Parked-MCP | Default since `0.9.0` (`antigravity-acp-mcp` and `agy-mcp` are aliases) |
-| `antigravity-acp-replay` | Replay | Explicit opt-in via `launch_config.json` |
+| `antigravity-acp` | Parked-MCP | Default since `0.9.0` (`antigravity-acp-mcp` and `agy-mcp` are aliases; MIT, authored by [Nanako0129](https://github.com/Nanako0129)) |
+| `antigravity-acp-replay` | Replay | Opt-in via `{"extra_providers": ["antigravity-acp-replay"]}` in `launch_config.json` |
 
-Parked-MCP (authored by [Nanako0129](https://github.com/Nanako0129), MIT
-licensed) exposes a per-session loopback Streamable-HTTP MCP endpoint that
-parks tool calls for Hermes to execute.
+### Key Plugin Settings
 
-To opt in to the Replay engine, add the following to
-`<HERMES_HOME>/plugins/model-providers/antigravity-acp/launch_config.json`
-(retaining existing keys) and restart Hermes:
+Configure via `hermes plugins config antigravity-acp-provider`, `${HERMES_HOME}/config.yaml`, or `HERMES_ANTIGRAVITY_ACP_*` env vars (highest precedence). Complete schema: [`plugin.yaml`](hermes-plugin/antigravity-acp/plugin.yaml).
 
-```json
-{"extra_providers": ["antigravity-acp-replay"]}
-```
-
-### Plugin Settings
-
-Settings declared in [`plugin.yaml`](hermes-plugin/antigravity-acp/plugin.yaml)
-can be configured in Hermes (`Settings > Plugins` or
-`hermes plugins config antigravity-acp-provider`), in `${HERMES_HOME}/config.yaml`,
-or via `HERMES_ANTIGRAVITY_ACP_*` environment variables (highest precedence).
-
-Key settings (see [`plugin.yaml`](hermes-plugin/antigravity-acp/plugin.yaml) for the complete schema):
-
-| Setting key | Default | Environment override |
+| Setting | Default | Environment override |
 |---|---|---|
-| `thinking_level` (`auto`/`low`/`medium`/`high`/`xhigh`) | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` / `HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL` |
+| `thinking_level` (`auto`/`low`/`medium`/`high`/`xhigh`) | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` |
 | `collapse_effort_models` (Parked-MCP) | `true` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS` |
 | `parked_disk_resume` (Parked-MCP) | `true` | `HERMES_ANTIGRAVITY_ACP_PARKED_DISK_RESUME` |
-| `max_idle_warm` | `4` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` |
-| `idle_ttl_seconds` | `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS` |
-| `step_deadline_seconds` | `300.0` | `HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS` |
-| `max_failovers` (`0..2`) | `1` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS` |
+| `max_idle_warm` / `idle_ttl_seconds` | `4` / `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` / `..._IDLE_TTL_SECONDS` |
+| `step_deadline_seconds` / `max_failovers` (`0..2`) | `300.0` / `1` | `HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS` / `..._MAX_FAILOVERS` |
 | `trace` | `false` | `HERMES_ANTIGRAVITY_ACP_TRACE` |
 
-> **Manual `plugins/model-providers/` installs:** Hermes Desktop may hide `plugins/model-providers/` entries from `Settings > Plugins`; configure them via `hermes plugins config`, `${HERMES_HOME}/config.yaml` (`plugins.entries.model-providers/antigravity-acp.settings`), or `HERMES_ANTIGRAVITY_ACP_*` env vars.
-
-### Isolated Home (Default On)
-
-Subprocesses default to `<HERMES_HOME>/plugin-data/antigravity-acp/isolated-home`
-(`0700`, starts empty) so vendor `.gemini` state stays out of your user home.
-Override with `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`:
-- Unset/empty: default isolated home (MUX launches bypass automatically).
-- `0` / `false` / `off` / `disabled`: opt out and use your regular home.
-- `/absolute/path`: use an existing directory (fail-closed if missing).
+> **Isolated home (default on):** Subprocesses use `<HERMES_HOME>/plugin-data/antigravity-acp/isolated-home` (`0700`) so vendor `.gemini` state stays out of your user home. Override with `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME` (`0`/`false`/`off`/`disabled` to opt out, or `/absolute/path` for an existing directory; mux launches bypass automatically).
 
 ---
 
-## Architecture, Privacy, and Verification Docs
+## Important: personal Antigravity OAuth and third-party harnesses
 
-- **Data, permissions & usage telemetry:** [docs/data-and-permissions.md](docs/data-and-permissions.md) · [docs/acp-usage-telemetry.md](docs/acp-usage-telemetry.md)
-- **Runtime & contracts:** [docs/provider-runtime.md](docs/provider-runtime.md) · [docs/design-c-opt-in.md](docs/design-c-opt-in.md) · [docs/multimodal-media-contract.md](docs/multimodal-media-contract.md)
-- **Optional MUX (preview):** [docs/mux-packaging.md](docs/mux-packaging.md) (excluded from default install; not for quota evasion)
-- **Verification & CI:** [docs/release-verification-matrix.md](docs/release-verification-matrix.md) · [docs/ci-main-push-scope.md](docs/ci-main-push-scope.md) · [docs/live-canary.md](docs/live-canary.md)
-- **Troubleshooting:** Run `python3 scripts/install_acp.py status` first, then see [docs/troubleshooting.md](docs/troubleshooting.md) · [docs/hermes-compatibility.md](docs/hermes-compatibility.md)
+> Google's [Antigravity Terms](https://antigravity.google/terms) restrict third-party use of personal Antigravity OAuth and describe account suspension or termination for breaches. The [FAQ](https://www.antigravity.google/docs/faq/) recommends Gemini Enterprise or Google AI Studio API keys for third-party coding agents; organizational access requires administrator approval.
+>
+> An advertised auth method does **not** prove third-party permission. Do not treat a personal subscription as a third-party API substitute or use account rotation to evade quotas. This project does not automate personal OAuth or hold Google credentials. See [docs/terms-and-licensing.md](docs/terms-and-licensing.md).
+
+---
+
+## Installation paths
+
+- **Standalone (default above):** `python3 scripts/install_acp.py install` installs and manages both the official runtime and provider together (`update`, `status`, `verify`, `delete`).
+- **Catalog path (Linux, macOS, Windows)** — provider and server are installed separately:
+  1. Run `hermes plugins install antigravity-acp-provider`. This step installs no Google binary.
+  2. Read the [official catalog entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml), check out this repository at that entry's exact `sha` (not `main`), and run `python3 scripts/install_official.py`.
+  - Do not use `scripts/install_acp.py install` for this step; use `install_official.py` (`--status`, `--verify`, `--uninstall`) for the server and `hermes plugins` for the provider. See the [ACP Registry entry](https://github.com/agentclientprotocol/registry/tree/main/antigravity-acp) and [docs/quick-start.md](docs/quick-start.md).
+
+---
+
+## OS support and verification tiers
+
+| Platform | Evidence |
+|---|---|
+| Linux x86_64 (Ubuntu 24.04) | Dedicated OS UID, real-binary clean-room lifecycle |
+| Linux aarch64 | Native hosted CI |
+| macOS arm64 | Native hosted CI |
+| Windows x64 / arm64 | Native hosted CI |
+
+<details>
+<summary>CI tiers, evidence classes & historical clean-room note</summary>
+
+- Historical [clean-room evidence](docs/official-server-1.4.4-clean-room-e2e-2026-11-07.md): the earlier shared-UID container lifecycle was NOT EXECUTED as clean-room acceptance evidence; an environment scrub does not establish a separate OS UID.
+- The credential-free `fake-acp` registry/regression job performs no live feed fetch, no authentication, and no real-binary execution. Real-binary execution in CI belongs to the dedicated-UID `acp-clean-room` job and to the platform install lanes.
+- Authentication, ACP initialize, model discovery, and real model inference are four distinct evidence classes; see [docs/release-verification-matrix.md](docs/release-verification-matrix.md), [docs/ci-main-push-scope.md](docs/ci-main-push-scope.md), [docs/clean-env-e2e-smoke.md](docs/clean-env-e2e-smoke.md), and [docs/live-canary.md](docs/live-canary.md).
+
+</details>
+
+---
+
+## Documentation
+
+- **Guides:** [Quick Start & Lifecycle](docs/quick-start.md) · [Troubleshooting](docs/troubleshooting.md) · [CLI vs Standalone Runtime](docs/opt-in-cli-runtime.md)
+- **Data & Usage:** [Data & Permissions](docs/data-and-permissions.md) · [Usage Telemetry](docs/acp-usage-telemetry.md) · [Terms & Licensing](docs/terms-and-licensing.md)
+- **Architecture:** [Provider Runtime](docs/provider-runtime.md) · [Parked-MCP Contracts](docs/design-c-opt-in.md) · [Multimodal Media Contract](docs/multimodal-media-contract.md) · [Hermes Compatibility](docs/hermes-compatibility.md)
+- **Optional Preview:** [MUX Packaging](docs/mux-packaging.md) (excluded from default install; not for quota evasion)
+
+<details>
+<summary>Data, permissions, processes & usage summary</summary>
+
+- **Network:** Runtime model/protocol traffic to Google originates from the Google-distributed proprietary binary over stdio; the plugin does not connect directly to Google's model service. Separately, the standalone installer fetches the pinned archive over HTTPS from `dl.google.com` during an explicit install command.
+- **Environment:** The ACP child receives a minimal allowlist carrying no ambient provider API keys, gateway tokens, or ambient session identity variables, plus a deliberately synthesized bounded set of `ACP_MUX_*` routing/session metadata (not Google credentials). It runs under the invoking account with no filesystem sandbox.
+- **Processes:** Default topology launches one official server child per ACP session or attempt (not daemonized services), so concurrency or retries can run more than one child over a Hermes lifetime. Healthy children are parked and reused when affinity matches.
+- **Usage:** Both engines return only an adapter-local token estimate in `completion.usage`; `usage_update` observations never populate request usage buckets (Replay exposes non-billing `context_occupancy`). `/quota` is unavailable.
+
+</details>
 
 ## License
 
